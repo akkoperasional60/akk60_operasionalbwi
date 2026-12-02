@@ -7,8 +7,10 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Eye,
   FileSpreadsheet,
   Filter,
+  History,
   Loader2,
   RefreshCw,
   Search,
@@ -21,14 +23,19 @@ import { logisticsStore } from '../../services/store';
 import { fetchWithTimeout } from '../../utils/fetchWithTimeout';
 import { useToast } from '../../context/ToastContext';
 import {
+  INDONESIAN_MONTHS,
+  buildYearOptions,
   diffDaysIso,
   formatDecimalId,
   formatIdrCurrency,
+  formatPeriodMonthLabel,
   formatShortWibDate,
   getTodayWibIso,
+  getTodayWibYearMonth,
   parseAccountingNumber,
   parseExcelDateToIso
 } from '../../utils/financeExcelUtils';
+import { FinancePaginationBar, FinancePageSize } from './FinancePaginationBar';
 
 export type PaymentStatusFaktur = 'SEBELUM' | 'SESUAI' | 'SETELAH' | 'BELUM / MACET';
 
@@ -48,6 +55,14 @@ export interface OverdueReceivableRecord {
   umurJtHari: number;
   statusFaktur: PaymentStatusFaktur;
   uploadedBy?: string | null;
+}
+
+export interface OverdueUploadHistoryEntry {
+  periodMonth: string;
+  invoiceCount: number;
+  totalNominal: number;
+  lastUploadedAt: string | null;
+  uploadedBy: string | null;
 }
 
 type UploadMode = 'append' | 'replace';
@@ -100,13 +115,6 @@ const resolveNetDaysAndCategory = (raw: unknown): { netDays: number; netCategory
   return { netDays: days, netCategory: `${days} HARI` };
 };
 
-const formatPeriodMonthLabel = (ym: string): string => {
-  if (!/^\d{4}-\d{2}$/.test(ym)) return ym || '-';
-  const [y, m] = ym.split('-').map(Number);
-  const dt = new Date(y, (m || 1) - 1, 1);
-  return dt.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
-};
-
 const computeStatusAndAge = (
   jatuhTempo: string | null,
   jumlahPembayaran: number,
@@ -123,37 +131,78 @@ const computeStatusAndAge = (
   return { umurJtHari, statusFaktur: 'SETELAH' };
 };
 
-export const PiutangMacetPage: React.FC = () => {
+const formatHistoryTimestamp = (iso?: string | null): string => {
+  if (!iso) return '-';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return '-';
+  return dt.toLocaleString('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+};
+
+export const UmurPiutangPelangganPage: React.FC = () => {
   const { addNotification } = useToast();
   const todayWib = useMemo(() => getTodayWibIso(), []);
+  const currentWibYm = useMemo(() => getTodayWibYearMonth(), []);
 
   const [records, setRecords] = useState<OverdueReceivableRecord[]>([]);
   const [availablePeriods, setAvailablePeriods] = useState<string[]>([]);
+  const [uploadHistory, setUploadHistory] = useState<OverdueUploadHistoryEntry[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Filters
-  const [selectedPeriodMonth, setSelectedPeriodMonth] = useState<string>('all');
-  const [selectedPeriodDate, setSelectedPeriodDate] = useState<string>('');
+  // Monthly Filters & Pagination
+  const [selectedFilterMonth, setSelectedFilterMonth] = useState<string>('all');
+  const [selectedFilterYear, setSelectedFilterYear] = useState<string>('all');
   const [selectedNetCategory, setSelectedNetCategory] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<FinancePageSize>(25);
 
-  // Upload Excel Modal State
+  // Upload Excel Modal State (Monthly Period)
   const [isUploadOpen, setIsUploadOpen] = useState<boolean>(false);
-  const [periodDateInput, setPeriodDateInput] = useState<string>(todayWib);
+  const [uploadMonth, setUploadMonth] = useState<string>(currentWibYm.month);
+  const [uploadYear, setUploadYear] = useState<string>(currentWibYm.year);
   const [uploadMode, setUploadMode] = useState<UploadMode>('append');
   const [confirmOverwriteChecked, setConfirmOverwriteChecked] = useState<boolean>(false);
   const [uploadFileName, setUploadFileName] = useState<string>('');
   const [parsedPreview, setParsedPreview] = useState<ParsedOverduePreviewRow[]>([]);
+  const [showPreviewPanel, setShowPreviewPanel] = useState<boolean>(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewSectionRef = useRef<HTMLDivElement | null>(null);
+
+  // Upload History Modal State
+  const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
 
   // Delete Period Modal State
   const [deletePeriodTarget, setDeletePeriodTarget] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+
+  const uploadPeriodMonth = `${uploadYear}-${uploadMonth}`;
+  const yearOptions = useMemo(() => buildYearOptions(availablePeriods), [availablePeriods]);
+
+  const activePeriodLabel = useMemo(() => {
+    if (selectedFilterMonth === 'all' && selectedFilterYear === 'all') {
+      return 'Semua Periode Bulan';
+    }
+    if (selectedFilterMonth !== 'all' && selectedFilterYear !== 'all') {
+      return formatPeriodMonthLabel(`${selectedFilterYear}-${selectedFilterMonth}`);
+    }
+    if (selectedFilterMonth !== 'all') {
+      const mLabel = INDONESIAN_MONTHS.find(m => m.value === selectedFilterMonth)?.label || selectedFilterMonth;
+      return `Bulan ${mLabel} (Semua Tahun)`;
+    }
+    return `Tahun ${selectedFilterYear}`;
+  }, [selectedFilterMonth, selectedFilterYear]);
 
   const fetchRecords = useCallback(async (showSpinner = false) => {
     if (showSpinner) setIsLoading(true);
@@ -171,8 +220,9 @@ export const PiutangMacetPage: React.FC = () => {
       }
       setRecords(Array.isArray(json.records) ? json.records : []);
       setAvailablePeriods(Array.isArray(json.availablePeriods) ? json.availablePeriods : []);
+      setUploadHistory(Array.isArray(json.uploadHistory) ? json.uploadHistory : []);
     } catch (err: any) {
-      setLoadError(err?.message || 'Gagal memuat data analisa Piutang Macet dari server.');
+      setLoadError(err?.message || 'Gagal memuat data analisa Umur Piutang Pelanggan dari server.');
     } finally {
       setIsLoading(false);
     }
@@ -182,20 +232,33 @@ export const PiutangMacetPage: React.FC = () => {
     void fetchRecords(true);
   }, [fetchRecords]);
 
+  // Reset pagination to page 1 whenever filters or page size change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    selectedFilterMonth,
+    selectedFilterYear,
+    selectedNetCategory,
+    selectedStatus,
+    searchQuery,
+    pageSize
+  ]);
+
   const handleRefresh = async () => {
     setIsRefreshing(true);
     await fetchRecords(false);
     setTimeout(() => setIsRefreshing(false), 300);
   };
 
-  // Filtered records (by periodMonth, periodDate, netCategory, status, search)
+  // Scoped records by Monthly Period (Bulan & Tahun)
   const periodScopedRecords = useMemo(() => {
     return records.filter(r => {
-      if (selectedPeriodMonth !== 'all' && r.periodMonth !== selectedPeriodMonth) return false;
-      if (selectedPeriodDate && r.periodDate !== selectedPeriodDate) return false;
+      const pm = r.periodMonth || String(r.periodDate || '').slice(0, 7);
+      if (selectedFilterYear !== 'all' && !pm.startsWith(`${selectedFilterYear}-`)) return false;
+      if (selectedFilterMonth !== 'all' && !pm.endsWith(`-${selectedFilterMonth}`)) return false;
       return true;
     });
-  }, [records, selectedPeriodMonth, selectedPeriodDate]);
+  }, [records, selectedFilterMonth, selectedFilterYear]);
 
   const netCategoryOptions = useMemo(() => {
     const extras = new Set<string>();
@@ -223,9 +286,23 @@ export const PiutangMacetPage: React.FC = () => {
     });
   }, [periodScopedRecords, selectedNetCategory, selectedStatus, searchQuery]);
 
-  // Analisa dashboard uses period-scoped + search/net/status?
-  // Note: To keep the two analytical tables consistent with period filter & search while letting row clicks toggle cross-filtering cleanly,
-  // we compute Net Pelanggan & Faktur Terbayar from `analysisBaseRecords` (filtered by periodMonth, periodDate, searchQuery).
+  const totalPages = useMemo(
+    () => Math.max(1, Math.ceil(filteredRecords.length / pageSize)),
+    [filteredRecords.length, pageSize]
+  );
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const paginatedRecords = useMemo(() => {
+    const safePage = Math.min(Math.max(1, currentPage), totalPages);
+    const start = (safePage - 1) * pageSize;
+    return filteredRecords.slice(start, start + pageSize);
+  }, [filteredRecords, currentPage, pageSize, totalPages]);
+
   const analysisBaseRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return periodScopedRecords.filter(r => {
@@ -266,12 +343,12 @@ export const PiutangMacetPage: React.FC = () => {
     const statusOrder: PaymentStatusFaktur[] = ['SEBELUM', 'SESUAI', 'SETELAH', 'BELUM / MACET'];
     const statusMap = new Map<
       PaymentStatusFaktur,
-      { status: PaymentStatusFaktur; label: string; count: number; nominal: number }
+      { status: PaymentStatusFaktur; shortLabel: string; count: number; nominal: number }
     >([
-      ['SEBELUM', { status: 'SEBELUM', label: 'SEBELUM (Sebelum Jatuh Tempo)', count: 0, nominal: 0 }],
-      ['SESUAI', { status: 'SESUAI', label: 'SESUAI (Tepat Jatuh Tempo)', count: 0, nominal: 0 }],
-      ['SETELAH', { status: 'SETELAH', label: 'SETELAH (Lewat Jatuh Tempo)', count: 0, nominal: 0 }],
-      ['BELUM / MACET', { status: 'BELUM / MACET', label: 'BELUM / MACET (Belum Dibayar)', count: 0, nominal: 0 }]
+      ['SEBELUM', { status: 'SEBELUM', shortLabel: 'SEBELUM', count: 0, nominal: 0 }],
+      ['SESUAI', { status: 'SESUAI', shortLabel: 'SESUAI', count: 0, nominal: 0 }],
+      ['SETELAH', { status: 'SETELAH', shortLabel: 'SETELAH', count: 0, nominal: 0 }],
+      ['BELUM / MACET', { status: 'BELUM / MACET', shortLabel: 'BELUM', count: 0, nominal: 0 }]
     ]);
 
     analysisBaseRecords.forEach(r => {
@@ -456,38 +533,49 @@ export const PiutangMacetPage: React.FC = () => {
 
       if (rows.length === 0) {
         throw new Error(
-          'Tidak ditemukan baris faktur yang valid. Pastikan kolom sesuai template Piutang Macet.'
+          'Tidak ditemukan baris faktur yang valid. Pastikan kolom sesuai template Umur Piutang Pelanggan.'
         );
       }
 
       setParsedPreview(rows);
+      setShowPreviewPanel(false);
     } catch (err: any) {
       setParsedPreview([]);
+      setShowPreviewPanel(false);
       setParseError(err?.message || 'Gagal membaca file Excel.');
     }
   };
 
-  const handleConfirmUpload = async () => {
-    if (parsedPreview.length === 0) return;
-    if (!periodDateInput) {
-      setParseError('Mohon pilih tanggal periode / bulan rekap terlebih dahulu.');
-      addNotification('sla_warning', 'Periode Belum Dipilih', 'Mohon pilih tanggal periode / bulan rekap terlebih dahulu.');
+  const handlePreviewFirst = () => {
+    if (parsedPreview.length === 0) {
+      setParseError('Pilih file Excel (.xls, .xlsx, .csv) terlebih dahulu sebelum melihat pratinjau.');
       return;
     }
+    setParseError(null);
+    setShowPreviewPanel(true);
+    setTimeout(() => {
+      previewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 50);
+  };
+
+  const handleConfirmUpload = async () => {
+    if (parsedPreview.length === 0) return;
     if (uploadMode === 'replace' && !confirmOverwriteChecked) {
-      setParseError('Centang konfirmasi Timpa Data untuk mengganti seluruh data periode ini.');
-      addNotification('sla_warning', 'Konfirmasi Timpa Data', 'Centang konfirmasi Timpa Data untuk mengganti seluruh data periode ini.');
+      const msg = `Centang konfirmasi untuk mengganti data bulan ${formatPeriodMonthLabel(uploadPeriodMonth)} terlebih dahulu.`;
+      setParseError(msg);
+      addNotification('sla_warning', 'Konfirmasi Diperlukan', msg);
       return;
     }
 
     setIsUploading(true);
+    setParseError(null);
     try {
       const res = await fetchWithTimeout('/api/finance/overdue-receivables/import', {
         method: 'POST',
         credentials: 'include',
         headers: logisticsStore.buildSessionAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          periodDate: periodDateInput,
+          periodMonth: uploadPeriodMonth,
           mode: uploadMode,
           rows: parsedPreview
         }),
@@ -500,19 +588,20 @@ export const PiutangMacetPage: React.FC = () => {
 
       addNotification(
         'delivery',
-        'Analisa Piutang Macet Disimpan',
-        `Berhasil menyimpan ${json.importedCount || parsedPreview.length} faktur untuk periode ${formatPeriodMonthLabel(periodDateInput.slice(0, 7))}.`
+        'Analisa Umur Piutang Disimpan',
+        `Berhasil menyimpan ${json.importedCount || parsedPreview.length} faktur untuk periode ${formatPeriodMonthLabel(uploadPeriodMonth)}.`
       );
       setIsUploadOpen(false);
       setParsedPreview([]);
+      setShowPreviewPanel(false);
       setUploadFileName('');
       setConfirmOverwriteChecked(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
-      setSelectedPeriodMonth(periodDateInput.slice(0, 7));
-      setSelectedPeriodDate('');
+      setSelectedFilterMonth(uploadMonth);
+      setSelectedFilterYear(uploadYear);
       await fetchRecords(false);
     } catch (err: any) {
-      const msg = err?.message || 'Gagal menyimpan data analisa Piutang Macet.';
+      const msg = err?.message || 'Gagal menyimpan data analisa Umur Piutang Pelanggan.';
       setParseError(msg);
       addNotification('sla_warning', 'Gagal Menyimpan Data', msg);
     } finally {
@@ -537,6 +626,7 @@ export const PiutangMacetPage: React.FC = () => {
       }
       setRecords(prev => prev.filter(item => item.id !== rec.id));
       addNotification('delivery', 'Faktur Dihapus', `Faktur ${rec.noFaktur} berhasil dihapus.`);
+      await fetchRecords(false);
     } catch (err: any) {
       addNotification('sla_warning', 'Gagal Menghapus Faktur', err?.message || 'Gagal menghapus data faktur.');
     }
@@ -561,11 +651,12 @@ export const PiutangMacetPage: React.FC = () => {
       }
       addNotification(
         'delivery',
-        'Periode Dihapus',
-        `Seluruh data Piutang Macet periode ${formatPeriodMonthLabel(deletePeriodTarget)} berhasil dihapus.`
+        'Periode Bulan Dihapus',
+        `Seluruh data Umur Piutang periode ${formatPeriodMonthLabel(deletePeriodTarget)} berhasil dihapus.`
       );
-      if (selectedPeriodMonth === deletePeriodTarget) {
-        setSelectedPeriodMonth('all');
+      if (`${selectedFilterYear}-${selectedFilterMonth}` === deletePeriodTarget) {
+        setSelectedFilterMonth('all');
+        setSelectedFilterYear('all');
       }
       setDeletePeriodTarget(null);
       await fetchRecords(false);
@@ -588,10 +679,10 @@ export const PiutangMacetPage: React.FC = () => {
         'Jumlah Pembayaran',
         'Tgl Terima / Last Payment'
       ],
-      ['TOKO MAJU JAYA', 'INV-2026-001', '01 Nop 2026', 14, '15 Nop 2026', 5000000, 5000000, '13 Nop 2026'],
-      ['CV BERKAH ABADI', 'INV-2026-002', '05 Nop 2026', 7, '12 Nop 2026', 3250000, 3250000, '12 Nop 2026'],
-      ['UD SUMBER REJEKI', 'INV-2026-003', '02 Nop 2026', 30, '02 Des 2026', 8400000, 8400000, '06 Des 2026'],
-      ['TOKO TUNAI MANDIRI', 'INV-2026-004', '10 Nop 2026', 0, '10 Nop 2026', 1750000, 0, '-']
+      ['TOKO MAJU JAYA', 'INV-2026-001', '01 Des 2026', 14, '15 Des 2026', 5000000, 5000000, '13 Des 2026'],
+      ['CV BERKAH ABADI', 'INV-2026-002', '05 Des 2026', 7, '12 Des 2026', 3250000, 3250000, '12 Des 2026'],
+      ['UD SUMBER REJEKI', 'INV-2026-003', '02 Des 2026', 30, '01 Jan 2027', 8400000, 8400000, '05 Jan 2027'],
+      ['TOKO TUNAI MANDIRI', 'INV-2026-004', '10 Des 2026', 0, '10 Des 2026', 1750000, 0, '-']
     ];
     const ws = XLSX.utils.aoa_to_sheet(sampleRows);
     ws['!cols'] = [
@@ -605,23 +696,19 @@ export const PiutangMacetPage: React.FC = () => {
       { wch: 22 }
     ];
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Template_Piutang_Macet');
-    XLSX.writeFile(wb, 'Template_Analisa_Piutang_Macet.xlsx');
+    XLSX.utils.book_append_sheet(wb, ws, 'Template_Umur_Piutang');
+    XLSX.writeFile(wb, `Template_Umur_Piutang_Pelanggan_${currentWibYm.periodMonth}.xlsx`);
   };
 
   const handleExportExcel = () => {
     if (analysisBaseRecords.length === 0) {
-      addNotification('sla_warning', 'Data Kosong', 'Tidak ada data analisa piutang untuk diekspor.');
+      addNotification('sla_warning', 'Data Kosong', 'Tidak ada data analisa umur piutang untuk diekspor.');
       return;
     }
 
-    const periodLabel =
-      selectedPeriodMonth === 'all' ? 'Semua Periode' : formatPeriodMonthLabel(selectedPeriodMonth);
-
-    // Sheet 1: Analisa_Piutang (formatted 2 decimals)
     const aoa: any[][] = [
-      ['HASIL ANALISA PEMBAYARAN PIUTANG — PT ANUGRAH KEMASAN KREATIF'],
-      ['Periode Analisa', periodLabel, '', 'Diekspor Pada', formatShortWibDate(todayWib)],
+      ['HASIL ANALISA UMUR PIUTANG PELANGGAN — PT ANUGRAH KEMASAN KREATIF'],
+      ['Periode Analisa', activePeriodLabel, '', 'Diekspor Pada', formatShortWibDate(todayWib)],
       [],
       ['1. REKAP NET PELANGGAN'],
       ['NET PELANGGAN', 'JUMLAH FAKTUR', 'PERSENTASE (%)', 'NOMINAL FAKTUR (Rp)', 'PERSENTASE (%)'],
@@ -643,7 +730,7 @@ export const PiutangMacetPage: React.FC = () => {
       ['2. REKAP FAKTUR TERBAYAR'],
       ['FAKTUR TERBAYAR', 'JUMLAH FAKTUR', 'PERSENTASE (%)', 'NOMINAL FAKTUR (Rp)', 'PERSENTASE (%)'],
       ...analysisMetrics.statusRows.map(r => [
-        r.status,
+        r.shortLabel,
         r.count,
         Number((r.pctCount / 100).toFixed(4)),
         Number(r.nominal.toFixed(2)),
@@ -667,7 +754,7 @@ export const PiutangMacetPage: React.FC = () => {
         Number((analysisMetrics.compliant.pctNominal / 100).toFixed(4))
       ],
       [
-        'LEBIH DARI JATUH TEMPO (SETELAH + BELUM / MACET)',
+        'LEBIH DARI JATUH TEMPO (SETELAH + BELUM)',
         analysisMetrics.late.count,
         Number((analysisMetrics.late.pctCount / 100).toFixed(4)),
         Number(analysisMetrics.late.nominal.toFixed(2)),
@@ -678,9 +765,8 @@ export const PiutangMacetPage: React.FC = () => {
     const wsSummary = XLSX.utils.aoa_to_sheet(aoa);
     wsSummary['!cols'] = [{ wch: 44 }, { wch: 16 }, { wch: 20 }, { wch: 22 }, { wch: 22 }];
 
-    // Apply 2-decimal formatting to summary cells
-    const netStartRow = 6; // 1-indexed row 6
-    const netEndRow = netStartRow + analysisMetrics.netRows.length; // includes TOTAL
+    const netStartRow = 6;
+    const netEndRow = netStartRow + analysisMetrics.netRows.length;
     for (let r = netStartRow; r <= netEndRow; r++) {
       const cCell = wsSummary[`C${r}`];
       const dCell = wsSummary[`D${r}`];
@@ -713,8 +799,7 @@ export const PiutangMacetPage: React.FC = () => {
 
     // Sheet 2: Rincian_Faktur
     const detailRows = filteredRecords.map(r => ({
-      Periode: r.periodMonth,
-      'Tgl Rekap': r.periodDate,
+      'Bulan Data': formatPeriodMonthLabel(r.periodMonth),
       'Nama Pelanggan': r.namaPelanggan,
       'No. Faktur': r.noFaktur,
       'Tgl Faktur': r.tglFaktur || '-',
@@ -724,13 +809,11 @@ export const PiutangMacetPage: React.FC = () => {
       'Total Faktur': Number(Number(r.totalFaktur || 0).toFixed(2)),
       'Jumlah Pembayaran': Number(Number(r.jumlahPembayaran || 0).toFixed(2)),
       'Tgl Terima / Last Payment': r.tglTerimaPayment || '-',
-      'Umur JT (Hari)': r.umurJtHari,
-      Status: r.statusFaktur
+      Status: r.statusFaktur === 'BELUM / MACET' ? 'BELUM' : r.statusFaktur
     }));
     const wsDetail = XLSX.utils.json_to_sheet(detailRows);
     wsDetail['!cols'] = [
-      { wch: 11 },
-      { wch: 12 },
+      { wch: 16 },
       { wch: 28 },
       { wch: 18 },
       { wch: 12 },
@@ -740,21 +823,23 @@ export const PiutangMacetPage: React.FC = () => {
       { wch: 18 },
       { wch: 18 },
       { wch: 22 },
-      { wch: 14 },
-      { wch: 16 }
+      { wch: 14 }
     ];
     for (let r = 2; r <= detailRows.length + 1; r++) {
+      const hCell = wsDetail[`H${r}`];
       const iCell = wsDetail[`I${r}`];
-      const jCell = wsDetail[`J${r}`];
+      if (hCell) hCell.z = '#,##0.00';
       if (iCell) iCell.z = '#,##0.00';
-      if (jCell) jCell.z = '#,##0.00';
     }
 
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, wsSummary, 'Analisa_Piutang');
+    XLSX.utils.book_append_sheet(wb, wsSummary, 'Analisa_Umur_Piutang');
     XLSX.utils.book_append_sheet(wb, wsDetail, 'Rincian_Faktur');
-    const suffix = selectedPeriodMonth === 'all' ? todayWib : selectedPeriodMonth;
-    XLSX.writeFile(wb, `Analisa_Piutang_Macet_${suffix}.xlsx`);
+    const suffix =
+      selectedFilterMonth !== 'all' && selectedFilterYear !== 'all'
+        ? `${selectedFilterYear}-${selectedFilterMonth}`
+        : todayWib;
+    XLSX.writeFile(wb, `Umur_Piutang_Pelanggan_${suffix}.xlsx`);
   };
 
   const previewSummary = useMemo(() => {
@@ -768,53 +853,86 @@ export const PiutangMacetPage: React.FC = () => {
     return { totalNominal, compliantCount, lateCount };
   }, [parsedPreview]);
 
-  const renderStatusBadge = (status: PaymentStatusFaktur, umurJtHari: number) => {
+  const applyPeriodMonthFilter = (ym: string) => {
+    const [y, m] = ym.split('-');
+    if (y && m) {
+      setSelectedFilterYear(y);
+      setSelectedFilterMonth(m);
+    }
+  };
+
+  const renderStatusBadge = (status: PaymentStatusFaktur) => {
     if (status === 'SEBELUM') {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold whitespace-nowrap">
+        <span className="inline-flex items-center justify-center gap-1 px-2.5 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold whitespace-nowrap">
           <CheckCircle2 className="w-3 h-3" />
-          SEBELUM ({umurJtHari}h)
+          <span>SEBELUM</span>
         </span>
       );
     }
     if (status === 'SESUAI') {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-semibold whitespace-nowrap">
+        <span className="inline-flex items-center justify-center gap-1 px-2.5 py-0.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-semibold whitespace-nowrap">
           <ShieldCheck className="w-3 h-3" />
-          SESUAI (0h)
+          <span>SESUAI</span>
         </span>
       );
     }
     if (status === 'SETELAH') {
       return (
-        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold whitespace-nowrap">
+        <span className="inline-flex items-center justify-center gap-1 px-2.5 py-0.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-semibold whitespace-nowrap">
           <Clock className="w-3 h-3" />
-          SETELAH (+{umurJtHari}h)
+          <span>SETELAH</span>
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-semibold whitespace-nowrap">
+      <span className="inline-flex items-center justify-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-semibold whitespace-nowrap">
         <AlertTriangle className="w-3 h-3" />
-        BELUM / MACET ({umurJtHari >= 0 ? `+${umurJtHari}` : umurJtHari}h)
+        <span>BELUM</span>
       </span>
     );
   };
 
+  const hasActiveFilter =
+    selectedFilterMonth !== 'all' ||
+    selectedFilterYear !== 'all' ||
+    selectedNetCategory !== 'all' ||
+    selectedStatus !== 'all' ||
+    Boolean(searchQuery);
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 p-4 sm:p-6 space-y-5">
-      {/* Header Ringkas */}
+      {/* Header Ringkas dengan Breadcrumb */}
       <div className="bg-white border border-slate-200 rounded-xl shadow-none px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
-            Piutang Macet
-          </h1>
+          <div className="text-xs font-medium text-slate-500 mb-1">
+            Keuangan <span aria-hidden="true">/</span>{' '}
+            <span className="text-slate-700 font-semibold">Umur Piutang Pelanggan</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+              Umur Piutang Pelanggan
+            </h1>
+            <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 text-xs font-semibold shadow-none">
+              {activePeriodLabel}
+            </span>
+          </div>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
             Analisa umur jatuh tempo, klasifikasi Net Pelanggan, dan persentase kepatuhan pembayaran faktur.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsHistoryOpen(true)}
+            className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-none inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
+          >
+            <History className="w-3.5 h-3.5 text-slate-500" />
+            <span>Lihat Riwayat Upload</span>
+          </button>
+
           <button
             type="button"
             onClick={handleDownloadTemplate}
@@ -857,52 +975,58 @@ export const PiutangMacetPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Bar Filter & Pencarian Menyatu */}
+      {/* Bar Filter Periode Bulanan & Pencarian Menyatu */}
       <div className="bg-white border border-slate-200 rounded-xl shadow-none p-4 space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-          {/* Period Month */}
+          {/* Bulan Data */}
           <div className="space-y-1">
             <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1">
               <Calendar className="w-3 h-3" />
-              <span>Periode Bulan</span>
+              <span>Bulan Data</span>
             </label>
             <select
-              value={selectedPeriodMonth}
-              onChange={(e) => setSelectedPeriodMonth(e.target.value)}
-              className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600"
+              value={selectedFilterMonth}
+              onChange={(e) => setSelectedFilterMonth(e.target.value)}
+              className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600 cursor-pointer"
             >
-              <option value="all">Semua Periode</option>
-              {availablePeriods.map(pm => (
-                <option key={pm} value={pm}>
-                  {formatPeriodMonthLabel(pm)} ({pm})
+              <option value="all">Semua Bulan</option>
+              {INDONESIAN_MONTHS.map(m => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
                 </option>
               ))}
             </select>
           </div>
 
-          {/* Specific Date */}
+          {/* Tahun */}
           <div className="space-y-1">
             <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1">
               <Calendar className="w-3 h-3" />
-              <span>Tanggal Rekap</span>
+              <span>Tahun</span>
             </label>
-            <div className="flex items-center gap-1">
-              <input
-                type="date"
-                value={selectedPeriodDate}
-                onChange={(e) => setSelectedPeriodDate(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600"
-              />
-              {selectedPeriodDate && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedPeriodDate('')}
-                  title="Reset filter tanggal rekap"
-                  className="h-9 px-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-500 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
+            <div className="flex items-center gap-1.5">
+              <select
+                value={selectedFilterYear}
+                onChange={(e) => setSelectedFilterYear(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600 cursor-pointer"
+              >
+                <option value="all">Semua Tahun</option>
+                {yearOptions.map(y => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilterMonth(currentWibYm.month);
+                  setSelectedFilterYear(currentWibYm.year);
+                }}
+                className="h-9 px-2.5 rounded-lg bg-slate-50 border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 whitespace-nowrap cursor-pointer shrink-0"
+              >
+                Bulan Ini
+              </button>
             </div>
           </div>
 
@@ -915,7 +1039,7 @@ export const PiutangMacetPage: React.FC = () => {
             <select
               value={selectedNetCategory}
               onChange={(e) => setSelectedNetCategory(e.target.value)}
-              className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600"
+              className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600 cursor-pointer"
             >
               <option value="all">Semua Syarat Net</option>
               {netCategoryOptions.map(cat => (
@@ -935,13 +1059,13 @@ export const PiutangMacetPage: React.FC = () => {
             <select
               value={selectedStatus}
               onChange={(e) => setSelectedStatus(e.target.value)}
-              className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600"
+              className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:bg-white focus:border-blue-600 cursor-pointer"
             >
               <option value="all">Semua Status</option>
               <option value="SEBELUM">SEBELUM (Lebih Cepat)</option>
               <option value="SESUAI">SESUAI (Tepat Waktu)</option>
               <option value="SETELAH">SETELAH (Terlambat)</option>
-              <option value="BELUM / MACET">BELUM / MACET</option>
+              <option value="BELUM / MACET">BELUM (Belum Ada Pembayaran)</option>
             </select>
           </div>
 
@@ -975,52 +1099,70 @@ export const PiutangMacetPage: React.FC = () => {
 
         {/* Period Snapshots Bar */}
         {availablePeriods.length > 0 && (
-          <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-2 text-xs">
-            <span className="text-slate-500 font-medium">Periode Tersimpan:</span>
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedPeriodMonth('all');
-                setSelectedPeriodDate('');
-              }}
-              className={`px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer transition ${
-                selectedPeriodMonth === 'all' && !selectedPeriodDate
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              Semua Periode
-            </button>
-            {availablePeriods.slice(0, 8).map(pm => {
-              const isSelected = selectedPeriodMonth === pm;
-              return (
-                <div
-                  key={pm}
-                  className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedPeriodMonth(pm);
-                      setSelectedPeriodDate('');
-                    }}
-                    className={`px-2.5 py-1 text-xs font-semibold cursor-pointer transition ${
-                      isSelected ? 'bg-blue-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
+          <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-500 font-medium">Bulan Tersimpan:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilterMonth('all');
+                  setSelectedFilterYear('all');
+                }}
+                className={`px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer transition ${
+                  selectedFilterMonth === 'all' && selectedFilterYear === 'all'
+                    ? 'bg-blue-600 border-blue-600 text-white'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                Semua Bulan
+              </button>
+              {availablePeriods.slice(0, 8).map(pm => {
+                const isSelected =
+                  selectedFilterYear !== 'all' &&
+                  selectedFilterMonth !== 'all' &&
+                  `${selectedFilterYear}-${selectedFilterMonth}` === pm;
+                return (
+                  <div
+                    key={pm}
+                    className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 overflow-hidden"
                   >
-                    {formatPeriodMonthLabel(pm)}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeletePeriodTarget(pm)}
-                    title={`Hapus seluruh data periode ${formatPeriodMonthLabel(pm)}`}
-                    className="px-1.5 py-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border-l border-slate-200 cursor-pointer transition"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              );
-            })}
+                    <button
+                      type="button"
+                      onClick={() => applyPeriodMonthFilter(pm)}
+                      className={`px-2.5 py-1 text-xs font-semibold cursor-pointer transition ${
+                        isSelected ? 'bg-blue-600 text-white' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {formatPeriodMonthLabel(pm)}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeletePeriodTarget(pm)}
+                      title={`Hapus seluruh data periode ${formatPeriodMonthLabel(pm)}`}
+                      className="px-1.5 py-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border-l border-slate-200 cursor-pointer transition"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFilterMonth('all');
+                  setSelectedFilterYear('all');
+                  setSelectedNetCategory('all');
+                  setSelectedStatus('all');
+                  setSearchQuery('');
+                }}
+                className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer transition"
+              >
+                Reset Filter
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1051,7 +1193,7 @@ export const PiutangMacetPage: React.FC = () => {
             {analysisMetrics.totalCount.toLocaleString('id-ID')} Faktur
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            {selectedPeriodMonth === 'all' ? 'Gabungan seluruh periode' : formatPeriodMonthLabel(selectedPeriodMonth)}
+            {activePeriodLabel}
           </p>
         </div>
 
@@ -1081,7 +1223,7 @@ export const PiutangMacetPage: React.FC = () => {
 
         <div className="bg-white border border-slate-200 rounded-xl shadow-none p-4">
           <span className="text-xs font-semibold text-slate-500 block">
-            Lewat Jatuh Tempo / Macet
+            Lewat Jatuh Tempo / Belum Bayar
           </span>
           <div className="text-2xl font-bold font-mono tabular-nums text-rose-600 mt-1.5">
             {formatDecimalId(analysisMetrics.late.pctCount, 2)}%
@@ -1215,14 +1357,6 @@ export const PiutangMacetPage: React.FC = () => {
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {analysisMetrics.statusRows.map(row => {
                     const isActive = selectedStatus === row.status;
-                    const badgeClass =
-                      row.status === 'SEBELUM'
-                        ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-                        : row.status === 'SESUAI'
-                        ? 'text-blue-700 bg-blue-50 border-blue-200'
-                        : row.status === 'SETELAH'
-                        ? 'text-rose-700 bg-rose-50 border-rose-200'
-                        : 'text-amber-700 bg-amber-50 border-amber-200';
                     return (
                       <tr
                         key={row.status}
@@ -1234,11 +1368,7 @@ export const PiutangMacetPage: React.FC = () => {
                         }`}
                       >
                         <td className="py-2.5 px-4 whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-lg border text-[11px] font-semibold ${badgeClass}`}
-                          >
-                            {row.status}
-                          </span>
+                          {renderStatusBadge(row.status)}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
                           {row.count.toLocaleString('id-ID')}
@@ -1342,7 +1472,7 @@ export const PiutangMacetPage: React.FC = () => {
                   LEBIH DARI JATUH TEMPO
                 </span>
                 <span className="text-[11px] font-semibold text-rose-700">
-                  SETELAH + BELUM / MACET
+                  SETELAH + BELUM
                 </span>
               </div>
 
@@ -1376,7 +1506,7 @@ export const PiutangMacetPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Detail Table Rincian Faktur */}
+      {/* Detail Table Rincian Faktur dengan Pagination */}
       <div className="bg-white border border-slate-200 rounded-xl shadow-none overflow-hidden">
         <div className="px-4 py-3 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1384,16 +1514,15 @@ export const PiutangMacetPage: React.FC = () => {
               Rincian Data Faktur &amp; Umur Jatuh Tempo
             </h2>
             <p className="text-xs text-slate-500">
-              Menampilkan {filteredRecords.length.toLocaleString('id-ID')} baris faktur sesuai filter aktif.
+              Total {filteredRecords.length.toLocaleString('id-ID')} faktur ({activePeriodLabel}).
             </p>
           </div>
-          {(selectedNetCategory !== 'all' || selectedStatus !== 'all' || searchQuery || selectedPeriodDate) && (
+          {(selectedNetCategory !== 'all' || selectedStatus !== 'all' || searchQuery) && (
             <button
               type="button"
               onClick={() => {
                 setSelectedNetCategory('all');
                 setSelectedStatus('all');
-                setSelectedPeriodDate('');
                 setSearchQuery('');
               }}
               className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-slate-50 border border-slate-200 hover:bg-slate-100 text-slate-700 shadow-none cursor-pointer"
@@ -1407,7 +1536,7 @@ export const PiutangMacetPage: React.FC = () => {
           <div className="p-12 text-center space-y-2">
             <Loader2 className="w-7 h-7 animate-spin text-blue-600 mx-auto" />
             <p className="text-xs font-medium text-slate-500">
-              Memuat analisa pembayaran piutang dari server...
+              Memuat analisa umur piutang pelanggan dari server...
             </p>
           </div>
         ) : filteredRecords.length === 0 ? (
@@ -1415,10 +1544,10 @@ export const PiutangMacetPage: React.FC = () => {
             <FileSpreadsheet className="w-10 h-10 text-slate-400 mx-auto stroke-[1.5]" />
             <div className="space-y-1">
               <h3 className="text-base font-bold text-slate-900">
-                Belum Ada Data Analisa Piutang Macet
+                Belum Ada Data Umur Piutang Pelanggan
               </h3>
               <p className="text-xs sm:text-sm text-slate-500 max-w-md mx-auto">
-                Unggah file Excel pembayaran faktur untuk menghitung umur jatuh tempo dan tingkat kepatuhan pelanggan.
+                Unggah file Excel pembayaran faktur per bulan data untuk menghitung umur jatuh tempo dan tingkat kepatuhan pelanggan.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -1442,73 +1571,91 @@ export const PiutangMacetPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px] font-semibold uppercase">
-                  <th className="py-2.5 px-4">Nama Pelanggan</th>
-                  <th className="py-2.5 px-3">No. Faktur</th>
-                  <th className="py-2.5 px-3">Tgl Faktur</th>
-                  <th className="py-2.5 px-3">Net</th>
-                  <th className="py-2.5 px-3">Jatuh Tempo</th>
-                  <th className="py-2.5 px-3 text-right">Total Faktur</th>
-                  <th className="py-2.5 px-3 text-right">Pembayaran</th>
-                  <th className="py-2.5 px-3">Tgl Terima</th>
-                  <th className="py-2.5 px-3 text-center">Umur JT / Status</th>
-                  <th className="py-2.5 px-3 text-center">Aksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 bg-white">
-                {filteredRecords.map(rec => (
-                  <tr key={rec.id} className="hover:bg-slate-50">
-                    <td className="py-2.5 px-4 font-semibold text-slate-900">
-                      {rec.namaPelanggan}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-slate-800 whitespace-nowrap">
-                      {rec.noFaktur}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
-                      {formatShortWibDate(rec.tglFaktur)}
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span className="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 font-semibold text-[11px]">
-                        {rec.netCategory}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-700 whitespace-nowrap">
-                      {formatShortWibDate(rec.jatuhTempo)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                      {formatIdrCurrency(rec.totalFaktur)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                      {rec.jumlahPembayaran > 0 ? formatIdrCurrency(rec.jumlahPembayaran) : '-'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
-                      {formatShortWibDate(rec.tglTerimaPayment)}
-                    </td>
-                    <td className="py-2.5 px-3 text-center">
-                      {renderStatusBadge(rec.statusFaktur, rec.umurJtHari)}
-                    </td>
-                    <td className="py-2.5 px-3 text-center">
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteSingleRow(rec)}
-                        title={`Hapus faktur ${rec.noFaktur}`}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[1020px] text-xs text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px] font-semibold uppercase">
+                    <th className="py-2.5 px-4 text-left">Nama Pelanggan</th>
+                    <th className="py-2.5 px-3 text-center">Bulan Data</th>
+                    <th className="py-2.5 px-3 text-left">No. Faktur</th>
+                    <th className="py-2.5 px-3 text-center">Tgl Faktur</th>
+                    <th className="py-2.5 px-3 text-center">Net</th>
+                    <th className="py-2.5 px-3 text-center">Jatuh Tempo</th>
+                    <th className="py-2.5 px-3 text-right">Total Faktur</th>
+                    <th className="py-2.5 px-3 text-right">Pembayaran</th>
+                    <th className="py-2.5 px-3 text-center">Tgl Terima</th>
+                    <th className="py-2.5 px-3 text-center">Umur JT / Status</th>
+                    <th className="py-2.5 px-3 text-center">Aksi</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {paginatedRecords.map(rec => (
+                    <tr key={rec.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-4 font-semibold text-slate-900">
+                        {rec.namaPelanggan}
+                      </td>
+                      <td className="py-2.5 px-3 text-center text-slate-600 font-medium whitespace-nowrap">
+                        {formatPeriodMonthLabel(rec.periodMonth)}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold text-slate-800 whitespace-nowrap">
+                        {rec.noFaktur}
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-mono text-slate-600 whitespace-nowrap">
+                        {formatShortWibDate(rec.tglFaktur)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                        <span className="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 font-semibold text-[11px]">
+                          {rec.netCategory}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-mono text-slate-700 whitespace-nowrap">
+                        {formatShortWibDate(rec.jatuhTempo)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                        {formatIdrCurrency(rec.totalFaktur)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {rec.jumlahPembayaran > 0 ? formatIdrCurrency(rec.jumlahPembayaran) : '-'}
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-mono text-slate-600 whitespace-nowrap">
+                        {formatShortWibDate(rec.tglTerimaPayment)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        {renderStatusBadge(rec.statusFaktur)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSingleRow(rec)}
+                          title={`Hapus faktur ${rec.noFaktur}`}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <FinancePaginationBar
+              totalItems={filteredRecords.length}
+              currentPage={currentPage}
+              pageSize={pageSize}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+              itemLabel="faktur"
+            />
+          </>
         )}
       </div>
 
-      {/* Modal Upload Excel Piutang Macet */}
+      {/* Modal Upload Excel Bulanan Umur Piutang Pelanggan */}
       {isUploadOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
@@ -1523,10 +1670,10 @@ export const PiutangMacetPage: React.FC = () => {
                 <FileSpreadsheet className="w-5 h-5 text-blue-600 shrink-0" />
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    Upload Excel Analisa Piutang Macet
+                    Upload Excel Analisa Umur Piutang Pelanggan
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Menghitung otomatis Umur Jatuh Tempo (Hari) dan status SEBELUM / SESUAI / SETELAH / BELUM.
+                    Menghitung otomatis klasifikasi Net Pelanggan dan status SEBELUM / SESUAI / SETELAH / BELUM per Bulan Data.
                   </p>
                 </div>
               </div>
@@ -1540,103 +1687,191 @@ export const PiutangMacetPage: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-5 space-y-4 overflow-y-auto">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700 block">
-                    1. Tanggal Periode / Bulan Rekap *
+            <div className="p-5 space-y-5 overflow-y-auto">
+              {/* 1. PERIODE BULAN DATA */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    1. Periode Bulan Data *
                   </label>
-                  <input
-                    type="date"
-                    value={periodDateInput}
-                    onChange={(e) => setPeriodDateInput(e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-mono font-semibold text-slate-900 focus:outline-none focus:bg-white focus:border-blue-600"
-                  />
-                  <p className="text-[11px] text-slate-500">
-                    Dikelompokkan ke periode:{' '}
-                    <strong>{formatPeriodMonthLabel(periodDateInput.slice(0, 7))}</strong>
-                  </p>
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 text-xs font-semibold">
+                    Target: {formatPeriodMonthLabel(uploadPeriodMonth)} ({uploadPeriodMonth})
+                  </span>
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700 block">
-                    2. Mode Penyimpanan *
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setUploadMode('append');
-                        setConfirmOverwriteChecked(false);
-                      }}
-                      className={`h-10 px-3 rounded-lg border text-xs font-semibold cursor-pointer shadow-none transition ${
-                        uploadMode === 'append'
-                          ? 'bg-blue-600 border-blue-600 text-white'
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">
+                      BULAN DATA
+                    </label>
+                    <select
+                      value={uploadMonth}
+                      onChange={(e) => setUploadMonth(e.target.value)}
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900 focus:outline-none focus:bg-white focus:border-blue-600 cursor-pointer"
                     >
-                      Tambah Data (Merge)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setUploadMode('replace')}
-                      className={`h-10 px-3 rounded-lg border text-xs font-semibold cursor-pointer shadow-none transition ${
-                        uploadMode === 'replace'
-                          ? 'bg-rose-600 border-rose-600 text-white'
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
+                      {INDONESIAN_MONTHS.map(m => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">
+                      TAHUN
+                    </label>
+                    <select
+                      value={uploadYear}
+                      onChange={(e) => setUploadYear(e.target.value)}
+                      className="w-full h-10 px-3 rounded-lg bg-slate-50 border border-slate-200 text-sm font-semibold text-slate-900 focus:outline-none focus:bg-white focus:border-blue-600 cursor-pointer"
                     >
-                      Timpa Data (Replace)
-                    </button>
+                      {yearOptions.map(y => (
+                        <option key={y} value={y}>
+                          {y}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
               </div>
 
-              {uploadMode === 'replace' && (
-                <label className="flex items-start gap-2.5 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={confirmOverwriteChecked}
-                    onChange={(e) => setConfirmOverwriteChecked(e.target.checked)}
-                    className="mt-0.5 rounded border-rose-300"
-                  />
-                  <span>
-                    <strong>Konfirmasi Timpa Data:</strong> Seluruh data Piutang Macet pada periode{' '}
-                    <strong>{formatPeriodMonthLabel(periodDateInput.slice(0, 7))}</strong> akan dihapus dan digantikan dengan isi file ini.
-                  </span>
+              {/* 2. MODE IMPORT (2 Kartu Pilihan Radio) */}
+              <div className="space-y-2">
+                <label className="text-xs font-bold text-slate-700 uppercase tracking-wider block">
+                  2. Mode Import *
                 </label>
-              )}
-
-              <div className="border border-dashed border-slate-300 rounded-xl p-4 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="text-xs font-bold text-slate-800">
-                    3. Pilih File Excel (.xlsx, .xls, .csv)
-                  </div>
-                  <p className="text-xs text-slate-500">
-                    {uploadFileName
-                      ? `File terpilih: ${uploadFileName}`
-                      : 'Kolom: Nama Pelanggan, No. Faktur, Tgl Faktur, Net Days Syarat Pelanggan, Jatuh Tempo, Total Faktur, Jumlah Pembayaran, Tgl Terima / Last Payment.'}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleDownloadTemplate}
-                    className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 shadow-none whitespace-nowrap cursor-pointer"
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Kartu 1: Tambahkan data */}
+                  <label
+                    className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition shadow-none ${
+                      uploadMode === 'append'
+                        ? 'border-blue-600 bg-white'
+                        : 'border-slate-200 bg-slate-50/70 hover:bg-white'
+                    }`}
                   >
-                    Template Excel
-                  </button>
-                  <label className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-none inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Pilih File</span>
                     <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".xlsx,.xls,.csv"
-                      onChange={handleExcelFileSelected}
-                      className="hidden"
+                      type="radio"
+                      name="overdue-import-mode"
+                      value="append"
+                      checked={uploadMode === 'append'}
+                      onChange={() => {
+                        setUploadMode('append');
+                        setConfirmOverwriteChecked(false);
+                      }}
+                      className="mt-1 w-4 h-4 accent-blue-600 cursor-pointer shrink-0"
                     />
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-bold text-slate-900">Tambahkan data</div>
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        Data bulan yang sama tidak dihapus. Faktur baru ditambahkan dan faktur yang sudah ada pada bulan terpilih diperbarui.
+                      </p>
+                    </div>
                   </label>
+
+                  {/* Kartu 2: Ganti data bulan ini */}
+                  <label
+                    className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition shadow-none ${
+                      uploadMode === 'replace'
+                        ? 'border-amber-300 bg-amber-50/60'
+                        : 'border-slate-200 bg-slate-50/70 hover:bg-amber-50/30'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="overdue-import-mode"
+                      value="replace"
+                      checked={uploadMode === 'replace'}
+                      onChange={() => setUploadMode('replace')}
+                      className="mt-1 w-4 h-4 accent-amber-600 cursor-pointer shrink-0"
+                    />
+                    <div className="space-y-0.5">
+                      <div className="text-sm font-bold text-slate-900">Ganti data bulan ini</div>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Hanya data pada periode bulan terpilih yang diganti dengan isi file Excel baru.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+
+                {uploadMode === 'replace' && (
+                  <label className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmOverwriteChecked}
+                      onChange={(e) => setConfirmOverwriteChecked(e.target.checked)}
+                      className="mt-0.5 rounded border-amber-300 accent-amber-600"
+                    />
+                    <span>
+                      <strong>Konfirmasi Ganti Data Bulan Ini:</strong> Seluruh data Umur Piutang Pelanggan periode{' '}
+                      <strong>{formatPeriodMonthLabel(uploadPeriodMonth)}</strong> akan digantikan dengan isi file Excel ini.
+                    </span>
+                  </label>
+                )}
+              </div>
+
+              {/* 3. Pilih File Excel + Aksi Preview Dulu & Lihat Riwayat Upload */}
+              <div className="space-y-3">
+                <div className="border border-dashed border-slate-300 rounded-xl p-4 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold text-slate-800">
+                      3. Pilih File Excel (.xlsx, .xls, .csv)
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      {uploadFileName
+                        ? `File terpilih: ${uploadFileName} (${parsedPreview.length} baris faktur siap)`
+                        : 'Kolom: Nama Pelanggan, No. Faktur, Tgl Faktur, Net Days Syarat Pelanggan, Jatuh Tempo, Total Faktur, Jumlah Pembayaran, Tgl Terima / Last Payment.'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleDownloadTemplate}
+                      className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 shadow-none whitespace-nowrap cursor-pointer"
+                    >
+                      Template Excel
+                    </button>
+                    <label className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-none inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Pilih File</span>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".xlsx,.xls,.csv"
+                        onChange={handleExcelFileSelected}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* Tombol Preview Dulu & Lihat Riwayat Upload */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePreviewFirst}
+                      className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 shadow-none inline-flex items-center gap-1.5 cursor-pointer transition"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Preview Dulu</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsHistoryOpen(true)}
+                      className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 shadow-none inline-flex items-center gap-1.5 cursor-pointer transition"
+                    >
+                      <History className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Lihat Riwayat Upload</span>
+                    </button>
+                  </div>
+
+                  {parsedPreview.length > 0 && !showPreviewPanel && (
+                    <span className="text-xs font-medium text-emerald-700">
+                      {parsedPreview.length} baris siap disimpan ke {formatPeriodMonthLabel(uploadPeriodMonth)}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -1647,13 +1882,14 @@ export const PiutangMacetPage: React.FC = () => {
                 </div>
               )}
 
-              {parsedPreview.length > 0 && (
-                <div className="space-y-2.5">
+              {/* Panel Pratinjau Hasil Excel */}
+              {showPreviewPanel && parsedPreview.length > 0 && (
+                <div ref={previewSectionRef} className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-blue-50 border border-blue-200 rounded-lg px-3.5 py-2.5 text-blue-900">
                     <div className="flex items-center gap-2 font-semibold">
-                      <CheckCircle2 className="w-4 h-4 text-blue-600" />
+                      <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
                       <span>
-                        Pratinjau: {parsedPreview.length} faktur · Sesuai JT: {previewSummary.compliantCount} · Terlambat/Macet: {previewSummary.lateCount}
+                        Pratinjau Bulan Data {formatPeriodMonthLabel(uploadPeriodMonth)}: {parsedPreview.length} faktur · Sesuai JT: {previewSummary.compliantCount} · Terlambat/Belum: {previewSummary.lateCount}
                       </span>
                     </div>
                     <span className="font-mono font-bold tabular-nums">
@@ -1667,11 +1903,11 @@ export const PiutangMacetPage: React.FC = () => {
                         <tr>
                           <th className="py-2 px-3">Pelanggan</th>
                           <th className="py-2 px-3">No. Faktur</th>
-                          <th className="py-2 px-3">Net</th>
-                          <th className="py-2 px-3">Jatuh Tempo</th>
+                          <th className="py-2 px-3 text-center">Net</th>
+                          <th className="py-2 px-3 text-center">Jatuh Tempo</th>
                           <th className="py-2 px-3 text-right">Total Faktur</th>
-                          <th className="py-2 px-3">Tgl Terima</th>
-                          <th className="py-2 px-3 text-center">Hasil Rumus Status</th>
+                          <th className="py-2 px-3 text-center">Tgl Terima</th>
+                          <th className="py-2 px-3 text-center">Hasil Status</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 bg-white">
@@ -1679,16 +1915,16 @@ export const PiutangMacetPage: React.FC = () => {
                           <tr key={`${row.noFaktur}-${i}`}>
                             <td className="py-1.5 px-3 font-semibold text-slate-900">{row.namaPelanggan}</td>
                             <td className="py-1.5 px-3 font-mono font-bold text-slate-900">{row.noFaktur}</td>
-                            <td className="py-1.5 px-3 text-slate-700">{row.netCategory}</td>
-                            <td className="py-1.5 px-3 font-mono text-slate-600">{row.jatuhTempo || '-'}</td>
+                            <td className="py-1.5 px-3 text-center text-slate-700">{row.netCategory}</td>
+                            <td className="py-1.5 px-3 text-center font-mono text-slate-600">{row.jatuhTempo || '-'}</td>
                             <td className="py-1.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
                               {formatIdrCurrency(row.totalFaktur)}
                             </td>
-                            <td className="py-1.5 px-3 font-mono text-slate-600">
+                            <td className="py-1.5 px-3 text-center font-mono text-slate-600">
                               {row.tglTerimaPayment || '-'}
                             </td>
                             <td className="py-1.5 px-3 text-center">
-                              {renderStatusBadge(row.statusFaktur, row.umurJtHari)}
+                              {renderStatusBadge(row.statusFaktur)}
                             </td>
                           </tr>
                         ))}
@@ -1723,8 +1959,121 @@ export const PiutangMacetPage: React.FC = () => {
                 <span>
                   {isUploading
                     ? 'Menyimpan...'
-                    : `Simpan ${parsedPreview.length} Faktur (${uploadMode === 'replace' ? 'Timpa Data' : 'Tambah Data'})`}
+                    : `Simpan ${parsedPreview.length} Faktur (${formatPeriodMonthLabel(uploadPeriodMonth)})`}
                 </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Lihat Riwayat Upload per Bulan Data */}
+      {isHistoryOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => setIsHistoryOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-none overflow-hidden flex flex-col max-h-[85vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <History className="w-5 h-5 text-blue-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Riwayat Upload Analisa Umur Piutang Pelanggan
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Ringkasan data tersimpan berdasarkan periode Bulan Data di database server.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsHistoryOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-200 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto">
+              {uploadHistory.length === 0 ? (
+                <div className="py-10 text-center space-y-2">
+                  <FileSpreadsheet className="w-8 h-8 text-slate-400 mx-auto stroke-[1.5]" />
+                  <p className="text-xs font-medium text-slate-500">
+                    Belum ada riwayat unggahan analisa Umur Piutang Pelanggan.
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[11px] font-semibold uppercase">
+                      <tr>
+                        <th className="py-2.5 px-3">Bulan Data</th>
+                        <th className="py-2.5 px-3 text-right">Jml Faktur</th>
+                        <th className="py-2.5 px-3 text-right">Total Faktur</th>
+                        <th className="py-2.5 px-3">Diunggah Oleh</th>
+                        <th className="py-2.5 px-3">Terakhir Update</th>
+                        <th className="py-2.5 px-3 text-center">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 bg-white">
+                      {uploadHistory.map(item => (
+                        <tr key={item.periodMonth} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3 font-bold text-slate-900 whitespace-nowrap">
+                            {formatPeriodMonthLabel(item.periodMonth)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                            {item.invoiceCount.toLocaleString('id-ID')}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                            {formatIdrCurrency(item.totalNominal)}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
+                            {item.uploadedBy || '-'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-500 whitespace-nowrap">
+                            {formatHistoryTimestamp(item.lastUploadedAt)}
+                          </td>
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  applyPeriodMonthFilter(item.periodMonth);
+                                  setIsHistoryOpen(false);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 text-[11px] font-semibold cursor-pointer"
+                              >
+                                Tampilkan
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeletePeriodTarget(item.periodMonth)}
+                                title={`Hapus bulan ${formatPeriodMonthLabel(item.periodMonth)}`}
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setIsHistoryOpen(false)}
+                className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 shadow-none cursor-pointer"
+              >
+                Tutup
               </button>
             </div>
           </div>
@@ -1748,7 +2097,7 @@ export const PiutangMacetPage: React.FC = () => {
                   Hapus Periode {formatPeriodMonthLabel(deletePeriodTarget)}?
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Seluruh data analisa Piutang Macet pada periode ini akan dihapus permanen.
+                  Seluruh data analisa Umur Piutang Pelanggan pada bulan ini akan dihapus permanen dari database server.
                 </p>
               </div>
             </div>
@@ -1768,7 +2117,7 @@ export const PiutangMacetPage: React.FC = () => {
                 className="rounded-lg px-3.5 py-2 text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-none inline-flex items-center gap-1.5 cursor-pointer"
               >
                 {isDeleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>Hapus Periode</span>
+                <span>Hapus Bulan Ini</span>
               </button>
             </div>
           </div>
